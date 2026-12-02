@@ -220,7 +220,7 @@ const run = async () => {
   await test('激活：面板/设置/事件/rpc 全部注册', () => {
     assert.ok(S.panelEntry, 'playerPanelTab 应注册');
     assert.strictEqual(S.panelError, null, `mount 不应报错：${S.panelError}`);
-    assert.ok(S.settingsSchema?.length >= 3, '设置 schema 应有 3 项');
+    assert.ok(S.settingsSchema?.length >= 5, '设置 schema 应有 5 项');
     assert.ok(S.rpcHandlers['session-event'], 'session-event 应订阅');
     assert.ok(S.eventHandlers['playback.songChanged'], 'songChanged 应订阅');
     assert.ok(S.eventHandlers['playback.queueChanged'], 'queueChanged 应订阅');
@@ -337,27 +337,88 @@ const run = async () => {
     assert.strictEqual(S.seekCalls.length, 0, '容差内不应 seek');
   });
 
-  await test('预取：joined 后对本地不可用的歌自动 fetchFromHost（cacheStatus 无 + resolve 不出）', async () => {
+  await test('预取：窗口 N=2 只缓存接下来两首（PF1 不可用被取，PF2 可解析跳过，PF3 在窗外不取）', async () => {
     // 回到 guest 会话（前面的 disconnected 已把会话清空）
     S.settingsValues.sourceMode = 'local-first';
+    S.settingsValues.prefetchWindow = 2;
+    S.settingsValues.prefetchThreshold = 0; // 0=填满窗口即可，不受水位线干扰
     S.rpcCalls.length = 0;
     S.fetchFromHostOk = true;
     S.cacheStatusHas = false;
-    // PF1 本机不可用（resolveSongsMap 不放它）→ 应预取；PF2 可用（有 ref）→ 跳过
+    // PF1 本机不可用（resolveSongsMap 不放它）→ 应预取；PF2 可用（有 ref）→ 跳过；PF3 排第 3=窗外
     S.resolveSongsMap.set('kugou:PF2', hostSong('PF2'));
     emitRpc('session-event', {
       kind: 'joined',
       data: {
         room: { hostName: '甲' },
         members: [{ id: 'host', name: '甲' }],
-        queue: { songs: [remoteSong('PF1'), remoteSong('PF2')], currentIndex: 0 },
-        state: null,
+        queue: { songs: [remoteSong('PF1'), remoteSong('PF2'), remoteSong('PF3')], currentIndex: -1 },
+        state: null, // 无当前歌 → 窗口=队列前 2 首
       },
     });
-    await sleep(1800); // 上一测试的 worker 可能正处于 900ms 睡眠中段，退出+拉起新 worker+PF1 取回要跨 1~2 个 gap
+    await sleep(1800); // 跨 1~2 个 900ms gap
     const fetchCalls = S.rpcCalls.filter((c) => c.name === 'fetchFromHost');
     assert.ok(fetchCalls.some((c) => c.payload?.song?.id === 'PF1'), 'PF1 本地不可用应被预取');
     assert.ok(!fetchCalls.some((c) => c.payload?.song?.id === 'PF2'), 'PF2 本地可解析不应预取');
+    assert.ok(!fetchCalls.some((c) => c.payload?.song?.id === 'PF3'), 'PF3 在窗口外（N=2）不应预取');
+  });
+
+  await test('预取：窗口滑动（主机切歌后 PF3 进入窗口被补位取回）', async () => {
+    S.rpcCalls.length = 0;
+    // 主机切到 PF1（队列第 1 首）→ 窗口滑到 [PF2, PF3]；PF2 已 ready，PF3 不可用 → 补位
+    emitRpc('session-event', {
+      kind: 'state',
+      data: { song: remoteSong('PF1'), positionSec: 0, playing: true, at: Date.now() },
+    });
+    await sleep(1400);
+    assert.ok(S.rpcCalls.some((c) => c.name === 'fetchFromHost' && c.payload?.song?.id === 'PF3'), '切歌后 PF3 进入窗口应补位');
+  });
+
+  await test('预取：水位线（窗口就绪数≥n 不触发；n 变大后才触发）', async () => {
+    // 窗口 [PF2, PF3]：PF2 ready（resolve 有）、PF3 已取回 ready → readyCount=2
+    // 设触发线 2：ready(2) >= 2 → 不应再取任何歌（队列里没有未就绪的了，天然不触发）
+    S.rpcCalls.length = 0;
+    S.settingsValues.prefetchThreshold = 2;
+    emitRpc('session-event', {
+      kind: 'state',
+      data: { song: remoteSong('PF1'), positionSec: 1, playing: true, at: Date.now() }, // 同窗口重算
+    });
+    await sleep(300);
+    assert.strictEqual(S.rpcCalls.filter((c) => c.name === 'fetchFromHost').length, 0, '窗口全就绪不应取');
+    // 换新队列造未就绪歌：窗口 [PF4, PF5]，触发线 1，PF4 ready → readyCount=1 >= 1 → PF5 不取
+    S.rpcCalls.length = 0;
+    S.resolveSongsMap.set('kugou:PF4', hostSong('PF4'));
+    S.settingsValues.prefetchWindow = 2;
+    S.settingsValues.prefetchThreshold = 1;
+    emitRpc('session-event', {
+      kind: 'queue',
+      data: { songs: [remoteSong('PF1'), remoteSong('PF4'), remoteSong('PF5')], currentIndex: 0 },
+    });
+    await sleep(1400);
+    assert.ok(!S.rpcCalls.some((c) => c.name === 'fetchFromHost' && c.payload?.song?.id === 'PF5'), 'readyCount(1) >= 触发线(1) 不应补位 PF5');
+    // 触发线降到 0（只填窗口）→ PF5 现在应该被取
+    S.rpcCalls.length = 0;
+    S.settingsValues.prefetchThreshold = 0;
+    emitRpc('session-event', {
+      kind: 'queue',
+      data: { songs: [remoteSong('PF1'), remoteSong('PF4'), remoteSong('PF5')], currentIndex: 0 },
+    });
+    await sleep(1400);
+    assert.ok(S.rpcCalls.some((c) => c.name === 'fetchFromHost' && c.payload?.song?.id === 'PF5'), '触发线降为 0 后 PF5 应补位');
+    S.settingsValues.prefetchThreshold = 0;
+  });
+
+  await test('预取：窗口 N=0 完全关闭', async () => {
+    S.rpcCalls.length = 0;
+    S.settingsValues.prefetchWindow = 0;
+    S.resolveSongsMap.delete('PF6');
+    emitRpc('session-event', {
+      kind: 'queue',
+      data: { songs: [remoteSong('PF1'), remoteSong('PF6')], currentIndex: 0 },
+    });
+    await sleep(400);
+    assert.ok(!S.rpcCalls.some((c) => c.name === 'fetchFromHost' && c.payload?.song?.id === 'PF6'), '窗口 0 不应预取');
+    S.settingsValues.prefetchWindow = 2;
   });
 
   await test('预取：cacheStatus 命中的歌不重复取（本机缓存已有）', async () => {
@@ -366,7 +427,7 @@ const run = async () => {
     S.resolveSongsMap.delete('PF3');
     emitRpc('session-event', {
       kind: 'queue',
-      data: { songs: [remoteSong('PF3')], currentIndex: 0 },
+      data: { songs: [remoteSong('PF1'), remoteSong('PF3')], currentIndex: 0 },
     });
     await sleep(400);
     assert.ok(!S.rpcCalls.some((c) => c.name === 'fetchFromHost' && c.payload?.song?.id === 'PF3'), '已有缓存不应再取');
@@ -387,16 +448,19 @@ const run = async () => {
   });
 
   await test('预取：disconnected 中止（worker 停止、队列清空）', async () => {
-    // 造一个长队列再立刻断开
+    // 造一个长窗口再立刻断开
+    S.settingsValues.prefetchWindow = 3;
+    S.settingsValues.prefetchThreshold = 0;
     emitRpc('session-event', {
       kind: 'joined',
-      data: { room: {}, members: [], queue: { songs: [remoteSong('PF5'), remoteSong('PF6'), remoteSong('PF7')], currentIndex: 0 }, state: null },
+      data: { room: {}, members: [], queue: { songs: [remoteSong('PF1'), remoteSong('PF5'), remoteSong('PF6'), remoteSong('PF7')], currentIndex: 0 }, state: null },
     });
     emitRpc('session-event', { kind: 'disconnected', data: { reason: 'test' } });
     await sleep(300);
     // 断开后即使 worker 还在跑，也不应再发 fetchFromHost（会话角色已清）
     const callsAfter = S.rpcCalls.filter((c) => c.name === 'fetchFromHost' && ['PF6', 'PF7'].includes(c.payload?.song?.id));
     assert.strictEqual(callsAfter.length, 0, '断开后不应继续预取');
+    S.settingsValues.prefetchWindow = 2;
     // 恢复 guest 会话（后续 onPlaybackFailed 系列测试依赖 role==='guest'）
     emitRpc('session-event', {
       kind: 'joined',

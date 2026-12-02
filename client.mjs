@@ -42,8 +42,9 @@ const state = {
   pendingFetch: new Map(), // key -> Promise（防重复取同一首）
   failedKeys: new Map(),   // 本地解析失败记录 key->ts（15分钟内不再试本地）
   prefetch: {
-    queue: [],             // 待预取的快照 DTO（主机歌单顺序）
-    queued: new Set(),     // 已在队列/已取过的 key（本次会话内不重复排）
+    queue: [],             // 待取的快照 DTO（窗口补位顺序=主机队列顺序）
+    readyKeys: new Set(),  // 窗口内已就绪的歌（本地可解析/已缓存/取回完成）
+    inflightKeys: new Set(), // 正在从主机取的 key（fetchFromHost 进行中）
     running: false,
     aborted: false,        // 会话结束置 true，worker 见之即停
     fetched: 0,
@@ -111,6 +112,26 @@ const registerSettings = () => {
           { value: 'udp', label: 'UDP' },
         ],
       },
+      {
+        key: 'prefetchWindow',
+        type: 'number',
+        label: T('预取窗口（首）', 'Prefetch window (songs)'),
+        description: T('成员端只缓存主机当前播放之后的 N 首（0=关闭预取）。例：填 2 就只缓存接下来的两曲。', 'Guest caches only the next N songs after the host position (0 = off). E.g. 2 = cache just the next two.'),
+        defaultValue: 2,
+        min: 0,
+        max: 100,
+        step: 1,
+      },
+      {
+        key: 'prefetchThreshold',
+        type: 'number',
+        label: T('预取触发线（剩 N 首时）', 'Prefetch threshold (when fewer than N cached)'),
+        description: T('窗口内已就绪（已缓存/取回中）的歌不足这个数就开始补位缓存。0=只补当前窗口不提前，-1 或更小=完全禁用补位。', 'Start backfilling when fewer than this many songs in the window are ready (cached/in-flight). 0 = fill the window only; negative = disable.'),
+        defaultValue: 1,
+        min: -1,
+        max: 100,
+        step: 1,
+      },
     ],
   });
 };
@@ -123,9 +144,11 @@ const readSettings = () => {
       sourceMode: ['local-first', 'local-only', 'follow-host'].includes(mode) ? mode : DEFAULT_SOURCE_MODE,
       defaultPort: clamp(Math.floor(Number(values.defaultPort ?? 24580)) || 24580, 1024, 65535),
       defaultTransport: values.defaultTransport === 'udp' ? 'udp' : 'tcp',
+      prefetchWindow: clamp(Math.floor(Number(values.prefetchWindow ?? 2)), 0, 100),
+      prefetchThreshold: clamp(Math.floor(Number(values.prefetchThreshold ?? 1)), -1, 100),
     };
   } catch {
-    return { sourceMode: DEFAULT_SOURCE_MODE, defaultPort: 24580, defaultTransport: 'tcp' };
+    return { sourceMode: DEFAULT_SOURCE_MODE, defaultPort: 24580, defaultTransport: 'tcp', prefetchWindow: 2, prefetchThreshold: 1 };
   }
 };
 
@@ -189,11 +212,11 @@ const onSessionEvent = (kind, data) => {
     case 'joined': {
       state.session = { ...(state.session || {}), active: true, role: 'guest' };
       if (Array.isArray(data?.members)) state.session.members = data.members;
-      if (data?.queue) applyRemoteQueue(data.queue);
-      if (data?.state) applyRemoteState(data.state);
-      // 加入即开始预取：把主机歌单里本地拿不到的歌提前缓存
+      if (data?.queue) { state.lastRemoteQueue = data.queue; applyRemoteQueue(data.queue); }
+      if (data?.state) { state.lastRemoteState = data.state; applyRemoteState(data.state); }
+      // 加入即开始滚动窗口预取（窗口/触发线由用户设置决定）
       resetPrefetch();
-      if (Array.isArray(data?.queue?.songs)) schedulePrefetch(data.queue.songs);
+      void schedulePrefetch(data?.queue?.songs ?? [], data?.state?.song ?? null);
       notifyListeners();
       break;
     }
@@ -204,11 +227,20 @@ const onSessionEvent = (kind, data) => {
       }
       break;
     }
-    case 'state': applyRemoteState(data); break;
+    case 'state': {
+      applyRemoteState(data);
+      // 主机切歌 → 窗口滑动：当前歌移出窗口，后面的歌补进来（水位线判定补位）
+      if (data?.song) {
+        state.lastRemoteState = data;
+        void schedulePrefetch(state.lastRemoteQueue?.songs ?? [], data.song);
+      }
+      break;
+    }
     case 'queue': {
+      state.lastRemoteQueue = data;
       applyRemoteQueue(data);
-      // 主机歌单更新 → 增量补预取（queued 集合去重，只排新歌）
-      if (Array.isArray(data?.songs)) schedulePrefetch(data.songs);
+      // 主机歌单更新 → 窗口重算（含新歌；queued 去重，只补需要取的）
+      void schedulePrefetch(data?.songs ?? [], state.lastRemoteState?.song ?? null);
       break;
     }
     case 'disconnected': {
@@ -431,10 +463,17 @@ const fetchFromHost = async (song) => {
   }
 };
 
-/* ---------------------------------------------------------------- 预取：提前缓存主机歌单（本地音源不可用的歌） */
+/* ---------------------------------------------------------------- 预取：滚动窗口提前缓存主机歌单
+ *
+ * 用户参数（模组设置 + 面板可调）：
+ *  - prefetchWindow   窗口 N：只缓存主机当前播放之后的 N 首（0=关闭预取）
+ *  - prefetchThreshold 触发线 n：窗口内"已就绪"（本地可解析/已缓存/取回中）的歌
+ *    不足 n 首时才开始补位；0=只填满窗口（next 未就绪才取），负数=完全禁用
+ *
+ * 窗口随主机播放推进而滑动（remote state/queue 更新时重算），切歌后自动补位新进入窗口的歌。
+ */
 
 const PREFETCH_GAP_MS = 900;      // 逐首间隔（低优先级，避免抢播放带宽）
-const PREFETCH_RESOLVE_GAP_MS = 350; // omni 直查间隔（限频保护）
 
 /**
  * 本地音源可用性判定（预取与播放失败共用）。
@@ -461,27 +500,71 @@ const checkLocalAvailability = async (snapshot) => {
   return { ok: false, how: 'unresolved' };
 };
 
-/** 把主机歌单排进预取队列（去重；local-only 不排） */
-const schedulePrefetch = (songs) => {
+/**
+ * 窗口重算 + 补位调度。输入：主机队列（快照 DTO 数组）+ 主机当前播放的快照。
+ * 窗口 = 主机队列中当前歌之后的 N 首（当前歌本身不占窗口）。
+ * 就绪判定：readyKeys 命中（本会话已验证/已取）→ 就绪；否则现场检查一次并把结果记入。
+ * 触发线：就绪数 < threshold → 从窗口里最早未就绪的歌开始补位取回，直到窗口填满。
+ */
+const schedulePrefetch = async (hostQueueSongs, hostCurrentSong) => {
   if (state.session?.role !== 'guest' || disposed) return;
-  if (readSettings().sourceMode === 'local-only') return;
+  const cfg = readSettings();
+  if (cfg.sourceMode === 'local-only' || cfg.prefetchWindow <= 0) return;
   const pf = state.prefetch;
-  let added = 0;
-  for (const snapshot of songs) {
+  if (pf.aborted) return;
+
+  const queueSongs = Array.isArray(hostQueueSongs) ? hostQueueSongs : [];
+  const currentKey = hostCurrentSong ? (keyOf(hostCurrentSong) || titleKeyOf(hostCurrentSong)) : '';
+  // 主机队列里当前歌的位置（找不到就视为从头播放，窗口=前 N 首）
+  let currentIndex = -1;
+  for (let i = 0; i < queueSongs.length; i++) {
+    const k = keyOf(queueSongs[i]) || titleKeyOf(queueSongs[i]);
+    if (currentKey && k === currentKey) { currentIndex = i; break; }
+  }
+  const windowStart = currentIndex >= 0 ? currentIndex + 1 : 0;
+  const windowSongs = queueSongs.slice(windowStart, windowStart + cfg.prefetchWindow);
+  if (windowSongs.length === 0) return;
+
+  // 窗口内逐首确认就绪状态（只对没记录过的 key 做现场检查）
+  let readyCount = 0;
+  const needFetch = [];
+  for (const snapshot of windowSongs) {
     const key = keyOf(snapshot) || titleKeyOf(snapshot);
-    if (!key || pf.queued.has(key)) continue;
-    pf.queued.add(key);
+    if (!key) { readyCount += 1; continue; }
+    if (pf.readyKeys.has(key) || pf.inflightKeys.has(key)) { readyCount += 1; continue; }
+    const availability = await checkLocalAvailability(snapshot);
+    if (availability.ok) {
+      pf.readyKeys.add(key); // 本地可用，永远不用从主机取
+      readyCount += 1;
+    } else if (cfg.prefetchThreshold < 0) {
+      // 补位被用户禁用：标记为已知不可用但不取
+      pf.readyKeys.add(key);
+    } else {
+      needFetch.push(snapshot);
+    }
+  }
+
+  // 水位线判定：就绪不足 n 首才补位（n=0 时 needFetch 非空即补——只保证窗口填满）
+  if (needFetch.length === 0) return;
+  if (cfg.prefetchThreshold > 0 && readyCount >= cfg.prefetchThreshold) return;
+
+  // 入补位队列（窗口顺序；已在队列/已取过的 key 跳过）
+  let added = 0;
+  for (const snapshot of needFetch) {
+    const key = keyOf(snapshot) || titleKeyOf(snapshot);
+    if (pf.inflightKeys.has(key) || pf.readyKeys.has(key)) continue;
+    if (pf.queue.some((s) => (keyOf(s) || titleKeyOf(s)) === key)) continue;
     pf.queue.push(snapshot);
     added += 1;
   }
   if (added > 0) {
-    pushActivity(tr(`预取队列 +${added}（提前缓存主机歌单里本地拿不到的歌）`, `Prefetch +${added} (caching host queue songs not available locally)`));
+    pushActivity(tr(`预取补位 +${added}（窗口就绪 ${readyCount}/${windowSongs.length}，触发线 ${cfg.prefetchThreshold}）`, `Prefetch backfill +${added} (ready ${readyCount}/${windowSongs.length}, threshold ${cfg.prefetchThreshold})`));
     void runPrefetchWorker();
   }
 };
 
-/** 预取 worker：串行逐首（可用性检查 → 需要才取），会话结束即停。
- *  pf 动态取 state.prefetch（resetPrefetch 原地清空，引用恒定）。 */
+/** 预取 worker：串行逐首取回，取完标 readyKeys，会话结束即停。
+ *  动态读 state.prefetch（resetPrefetch 原地清空，引用恒定）。 */
 const runPrefetchWorker = async () => {
   if (state.prefetch.running) return;
   state.prefetch.running = true;
@@ -492,15 +575,17 @@ const runPrefetchWorker = async () => {
       if (pf.queue.length <= 0 || pf.aborted || disposed || state.session?.role !== 'guest') break;
       const snapshot = pf.queue.shift();
       if (!snapshot) break;
+      const key = keyOf(snapshot) || titleKeyOf(snapshot);
+      if (key) pf.inflightKeys.add(key);
       try {
-        const availability = await checkLocalAvailability(snapshot);
-        if (availability.ok) {
-          pf.skipped += 1;
-        } else if (readSettings().sourceMode !== 'local-only') {
-          const ok = await fetchFromHost(snapshot);
-          if (ok) pf.fetched += 1;
+        const ok = await fetchFromHost(snapshot);
+        if (ok) {
+          pf.fetched += 1;
+          if (key) pf.readyKeys.add(key);
         }
-      } catch { /* 单首失败不影响队列 */ }
+      } catch { /* 单首失败不影响队列（下次窗口重算会再试） */ } finally {
+        if (key) pf.inflightKeys.delete(key);
+      }
       // 节流刷新面板（预取进度）
       if (Date.now() - lastNotify > 1500) {
         lastNotify = Date.now();
@@ -511,7 +596,7 @@ const runPrefetchWorker = async () => {
   } finally {
     state.prefetch.running = false;
     notifyListeners();
-    // 退出瞬间若又排了新歌（增量补充），拉起新一轮 worker
+    // 退出瞬间若又排了新歌（窗口滑动补位），拉起新一轮 worker
     const pf = state.prefetch;
     if (!pf.aborted && !disposed && pf.queue.length > 0 && state.session?.role === 'guest') {
       setTimeout(() => { void runPrefetchWorker(); }, 0);
@@ -519,18 +604,21 @@ const runPrefetchWorker = async () => {
   }
 };
 
-/** 会话结束：中止预取（清队列；queued 保留——本会话不重复排已处理过的） */
+/** 会话结束：中止预取（清队列与就绪记录） */
 const abortPrefetch = () => {
   const pf = state.prefetch;
   pf.aborted = true;
   pf.queue.length = 0;
+  pf.readyKeys.clear();
+  pf.inflightKeys.clear();
 };
 
 /** 新会话开始：重置预取状态（原地清空——worker 闭包动态读 state.prefetch，不换对象引用） */
 const resetPrefetch = () => {
   const pf = state.prefetch;
   pf.queue.length = 0;
-  pf.queued.clear();
+  pf.readyKeys.clear();
+  pf.inflightKeys.clear();
   pf.aborted = false;
   pf.fetched = 0;
   pf.skipped = 0;
@@ -844,10 +932,44 @@ const mountPanel = (container, ctx) => {
         const pf = state.prefetch;
         const pending = pf.queue.length;
         info.textContent = pending > 0
-          ? tr(`正在跟随主机播放；预缓存中：还剩 ${pending} 首（已取 ${pf.fetched}，本地可用跳过 ${pf.skipped}）。`, `Following host; prefetching: ${pending} left (fetched ${pf.fetched}, skipped ${pf.skipped} locally available).`)
+          ? tr(`正在跟随主机播放；预缓存中：还剩 ${pending} 首（已取 ${pf.fetched}）。`, `Following host; prefetching: ${pending} left (fetched ${pf.fetched}).`)
           : tr('正在跟随主机播放。主机切换歌曲/歌单时本机自动跟随。', 'Following the host. Song/queue changes follow automatically.');
       }
       sessionCard.appendChild(info);
+      // guest：预取快捷调节（窗口 N / 触发线 n），改完立即按新参数重算窗口
+      if (role === 'guest') {
+        const pfRow = document.createElement('div');
+        pfRow.style.cssText = css.row;
+        const mkNum = (labelText, key, minV, maxV) => {
+          const wrap = document.createElement('span');
+          wrap.style.cssText = 'display:inline-flex;align-items:center;gap:5px;';
+          const lab = document.createElement('span');
+          lab.style.cssText = css.sectionHint;
+          lab.textContent = labelText;
+          wrap.appendChild(lab);
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.min = String(minV); input.max = String(maxV);
+          input.style.cssText = `${css.input};max-width:70px;flex:none;padding:3px 7px;`;
+          input.value = String(readSettings()[key]);
+          input.addEventListener('change', () => {
+            const v = Math.max(minV, Math.min(maxV, Math.floor(Number(input.value) || 0)));
+            input.value = String(v);
+            try { settingsSection.settings.set({ [key]: v }); } catch { /* 写失败下次重读 */ }
+            // 参数变化 → 立即按新窗口重算（窗口改小不清已取的歌，缓存不浪费）
+            void schedulePrefetch(state.lastRemoteQueue?.songs ?? [], state.lastRemoteState?.song ?? null);
+          });
+          wrap.appendChild(input);
+          return wrap;
+        };
+        pfRow.appendChild(mkNum(tr('缓存接下来', 'Cache next'), 'prefetchWindow', 0, 100));
+        pfRow.appendChild(mkNum(tr('首；剩', 'songs; backfill at'), 'prefetchThreshold', -1, 100));
+        const lab2 = document.createElement('span');
+        lab2.style.cssText = css.sectionHint;
+        lab2.textContent = tr('首未就绪时开始缓存（0=只填窗口，-1=关闭）', ' songs not ready (0 = fill window only, -1 = off)');
+        pfRow.appendChild(lab2);
+        sessionCard.appendChild(pfRow);
+      }
       const sourceRow = document.createElement('div');
       sourceRow.style.cssText = css.row;
       const sourceLabel = document.createElement('span');

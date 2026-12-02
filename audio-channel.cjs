@@ -85,16 +85,18 @@ function decryptChunk(keyBuf, reqId, seq, boxed) {
  */
 function createSimpleAssembler({ onDone, onProgress }) {
   const parts = new Map();
-  let lastSeq = -1;
+  let lastSeq = -1;       // 收到 last 块时记下它的序号；-1=还没见 last
+  let done = false;       // 已拼装完成（防重入）
   let received = 0;
   let completed = null;
   return {
     feed(seq, isLast, plain) {
-      if (lastSeq >= 0) return;
+      if (done) return;
       if (!parts.has(seq)) { parts.set(seq, plain); received += plain.length; }
-      if (isLast) lastSeq = seq;
-      onProgress && onProgress(seq, received, lastSeq);
-      if (lastSeq >= 0 && parts.size === lastSeq + 1) {
+      if (isLast && lastSeq < 0) lastSeq = seq;
+      onProgress && onProgress(seq, received, done ? 987654321 : lastSeq);
+      // 到齐判定：见过 last 块且块数覆盖 0..lastSeq —— last 先到/中间到也照样等后续块
+      if (lastSeq >= 0 && parts.size >= lastSeq + 1) {
         const buf = Buffer.allocUnsafe(received);
         let off = 0;
         for (let i = 0; i <= lastSeq; i++) {
@@ -102,12 +104,12 @@ function createSimpleAssembler({ onDone, onProgress }) {
           p.copy(buf, off);
           off += p.length;
         }
-        completed = buf; // 完成后由 buffer 属性取用，防重入靠 lastSeq 哨兵
-        lastSeq = 987654321; // 防重入标记（>0 即完成）
+        done = true;
+        completed = buf;
         onDone(buf);
       }
     },
-    isDone() { return lastSeq > 0; },
+    isDone() { return done; },
     get buffer() { return completed; },
     receivedBytes() { return received; },
   };
