@@ -1,0 +1,3 @@
+scripts/client-test/node_modules
+scripts/client-test/out.txt
+*.tmp
